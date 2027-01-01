@@ -335,6 +335,105 @@ def parse_archive(raw: bytes) -> list[dict]:
     return result
 
 
+def _extract_single_txt(raw):
+    """Extract exactly one .txt file from a ZIP with full path, size and ratio checks."""
+    end = raw.rfind(b"PK\x05\x06", max(0, len(raw) - 65557))
+    if (
+        end < 0
+        or end + 22 > len(raw)
+        or int.from_bytes(raw[end + 10 : end + 12], "little") > 4096
+    ):
+        raise ValueError("Invalid ZIP or too many files in the archive.")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        if len(archive.filelist) > 4096:
+            raise ValueError("Too many entries in the ZIP.")
+        txts = []
+        paths = set()
+        for info in archive.infolist():
+            name = info.orig_filename
+            if (
+                name.startswith("/")
+                or ".." in name.split("/")
+                or "\\" in name
+                or "\0" in name
+                or re.match(r"^[a-z]:", name, re.I)
+                or stat.S_ISLNK(info.external_attr >> 16)
+            ):
+                raise ValueError("Unsafe path or symlink in the ZIP.")
+            if name.startswith("__MACOSX/") or info.is_dir():
+                continue
+            if name in paths:
+                raise ValueError("Ambiguous duplicate file in the ZIP.")
+            paths.add(name)
+            if name.lower().endswith(".txt"):
+                txts.append(info)
+        if len(txts) != 1:
+            return None
+        info = txts[0]
+        if info.file_size > MAX_EXPANDED:
+            raise ValueError("Expanded chat export exceeds 64 MiB.")
+        if (
+            info.flag_bits & 1
+            or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+            or info.file_size > max(info.compress_size * 300, 1024**2)
+        ):
+            raise ValueError("Encrypted, unsupported or excessively compressed file.")
+        with archive.open(info) as src:
+            data = src.read(MAX_EXPANDED + 1)
+        if len(data) != info.file_size or len(data) > MAX_EXPANDED:
+            raise ValueError("Unexpected expanded file size.")
+        return data
+
+
+def parse_upload(raw: bytes) -> list[dict]:
+    """Read an Instagram JSON/ZIP or a WhatsApp .txt/.zip export in memory."""
+    import transcripts
+
+    if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_ARCHIVE:
+        raise ValueError("Use a nonempty export up to 32 MiB.")
+    if raw.startswith(b"PK"):
+        try:
+            threads = parse_archive(raw)
+        except ValueError as ig_err:
+            try:
+                txt_bytes = _extract_single_txt(raw)
+            except (
+                zipfile.BadZipFile,
+                zipfile.LargeZipFile,
+                EOFError,
+                RuntimeError,
+                OSError,
+                zlib.error,
+                OverflowError,
+            ):
+                raise ig_err from None
+            if txt_bytes is None:
+                raise ig_err from None
+            try:
+                text = txt_bytes.decode("utf-8-sig")
+            except UnicodeError:
+                raise ValueError("Unreadable WhatsApp text export.") from None
+            if not transcripts.is_whatsapp(text):
+                raise ValueError(
+                    "Choose a WhatsApp .txt/.zip or an Instagram JSON/ZIP export."
+                ) from None
+            return [transcripts.parse_chat(text, pasted=False)]
+        for t in threads:
+            t.update(source="instagram", dated=True, labelled=True, suggestedSelf="")
+        return threads
+    try:
+        decoded = raw.decode("utf-8-sig")
+    except UnicodeError:
+        decoded = None
+    # Check WhatsApp before JSON because iOS WhatsApp lines start with '['.
+    if decoded is not None and transcripts.is_whatsapp(decoded):
+        return [transcripts.parse_chat(decoded, pasted=False)]
+    threads = parse_archive(raw)
+    for t in threads:
+        t.update(source="instagram", dated=True, labelled=True, suggestedSelf="")
+    return threads
+
+
 # The model session contains only public weights. Context embeddings live on the
 # individual Memory instance and never enter a shared or persistent index.
 MODEL_DIR = Path(__file__).resolve().parent / ".model-e5"
@@ -463,7 +562,7 @@ def _hour(row):
     return datetime.fromtimestamp(row["timestamp"] // 1000, UTC).hour
 
 
-def _summary(speaker, messages, turns, starts, pairs):
+def _summary(speaker, messages, turns, starts, pairs, *, dated=True):
     rows = [m for m in messages if m["speaker"] == speaker]
     bubbles = [t for t in turns if t[0]["speaker"] == speaker]
     openings = [m for m in starts if m["speaker"] == speaker]
@@ -471,16 +570,20 @@ def _summary(speaker, messages, turns, starts, pairs):
     written = [r for r in rows if not (r["attachment"] and r["text"].startswith("["))]
     words = [_WORDS.findall(r["text"].casefold()) for r in written]
     lengths = [len(w) for w in words]
-    delays = [
-        (reply[0]["timestamp"] - context[-1]["timestamp"]) / 60000
-        for context, reply in pairs
-    ]
+    delays = (
+        [
+            (reply[0]["timestamp"] - context[-1]["timestamp"]) / 60000
+            for context, reply in pairs
+        ]
+        if dated
+        else []
+    )
     questions = [m for m in written if _QUESTION.search(m["text"])]
     emojis = [m for m in written if _EMOJI.search(m["text"])]
     cased = [m for m in written if m["text"].lower() != m["text"].upper()]
     lower = [m for m in cased if m["text"].islower()]
     multi = [b for b in bubbles if len(b) > 1]
-    hours = Counter(_hour(m) for m in rows)
+    hours = Counter(_hour(m) for m in rows) if dated else Counter()
     top = Counter(
         word
         for seq in words
@@ -491,7 +594,7 @@ def _summary(speaker, messages, turns, starts, pairs):
     stats = {
         "messages": n,
         "bursts": len(bubbles),
-        "sessions": len(starts),
+        "sessions": len(starts) if dated else 1 if rows else 0,
         "replies": len(pairs),
         "medianWords": median(lengths) if lengths else 0,
         "medianReplyMinutes": round(median(delays), 2) if delays else None,
@@ -499,9 +602,9 @@ def _summary(speaker, messages, turns, starts, pairs):
         "emojiRate": _rate(len(emojis), len(written)),
         "lowercaseRate": _rate(len(lower), len(cased)),
         "multiBubbleRate": _rate(len(multi), len(bubbles)),
-        "initiationRate": _rate(len(openings), len(starts)),
+        "initiationRate": _rate(len(openings), len(starts)) if dated else 0,
         "topWords": popular,
-        "activeHoursUTC": [h for h, _ in hours.most_common(3)],
+        "activeHoursUTC": [h for h, _ in hours.most_common(3)] if dated else [],
         "reactions": sum(r["reactions"] for r in rows),
         "attachments": sum(r["attachment"] for r in rows),
     }
@@ -599,12 +702,13 @@ def _summary(speaker, messages, turns, starts, pairs):
                 f"Median length shifted from {old:g} to {new:g} words comparing the first and last {width} messages.",
                 [written[0], written[-1]],
             )
-    hour = stats["activeHoursUTC"][0]
-    observe(
-        f"Most frequent hour was {hour:02d}:00–{hour:02d}:59 UTC ({hours[hour]} of {n} messages).",
-        [m for m in rows if _hour(m) == hour][-4:],
-    )
-    if delays:
+    if dated and stats["activeHoursUTC"]:
+        hour = stats["activeHoursUTC"][0]
+        observe(
+            f"Most frequent hour was {hour:02d}:00–{hour:02d}:59 UTC ({hours[hour]} of {n} messages).",
+            [m for m in rows if _hour(m) == hour][-4:],
+        )
+    if dated and delays:
         typical = median(delays)
         c, r = pairs[min(range(len(delays)), key=lambda i: abs(delays[i] - typical))]
         observe(
@@ -613,35 +717,36 @@ def _summary(speaker, messages, turns, starts, pairs):
         )
     # Quote explicit statements rather than inferring a trait or permanent fact.
     facts = []
-    for row in reversed(written):
-        text = " ".join(row["text"].split())
-        match = _FACT.search(text)
-        if (
-            not match
-            or match.start() > 20
-            or _QUESTION.search(text)
-            or re.search(r"(?i)@|https?://|\d{4,}|<\||password|address", text)
-        ):
-            continue
-        snippet = text[:112] + ("…" if len(text) > 112 else "")
-        if any(snippet == f[0] for f in facts):
-            continue
-        facts.append((snippet, row))
-        if len(facts) == 2:
-            break
-    for snippet, row in facts:
-        day = datetime.fromtimestamp(row["timestamp"] // 1000, UTC).date().isoformat()
-        observe(f"Wrote on {day} UTC: “{snippet}”", [row])
-    if facts:
-        # Keep one explicitly attributed statement among the first five prompt cues.
-        observations.insert(
-            min(2, len(observations) - len(facts)), observations.pop(-len(facts))
-        )
+    if dated:
+        for row in reversed(written):
+            text = " ".join(row["text"].split())
+            match = _FACT.search(text)
+            if (
+                not match
+                or match.start() > 20
+                or _QUESTION.search(text)
+                or re.search(r"(?i)@|https?://|\d{4,}|<\||password|address", text)
+            ):
+                continue
+            snippet = text[:112] + ("…" if len(text) > 112 else "")
+            if any(snippet == f[0] for f in facts):
+                continue
+            facts.append((snippet, row))
+            if len(facts) == 2:
+                break
+        for snippet, row in facts:
+            day = datetime.fromtimestamp(row["timestamp"] // 1000, UTC).date().isoformat()
+            observe(f"Wrote on {day} UTC: “{snippet}”", [row])
+        if facts:
+            # Keep one explicitly attributed statement among the first five prompt cues.
+            observations.insert(
+                min(2, len(observations) - len(facts)), observations.pop(-len(facts))
+            )
     if emojis:
         observe(
             f"Emoji appeared in {len(emojis)} of {len(written)} texts.", emojis[-4:]
         )
-    if openings:
+    if dated and openings:
         observe(
             f"Opened {len(openings)} of {len(starts)} sessions, separated by at least 6 hours.",
             openings[-4:],
@@ -662,9 +767,10 @@ class Memory:
     the incoming side of each exchange. The response is fetched after ranking.
     """
 
-    def __init__(self, messages, *, cutoff=None, semantic=True):
+    def __init__(self, messages, *, cutoff=None, semantic=True, dated=True):
         if cutoff is not None:
             _timestamp(cutoff)
+        self.dated = bool(dated)
         self._lock = threading.Lock()
         self._vectors = {}
         self.corrections = {}
@@ -741,7 +847,7 @@ class Memory:
         self._encoder = _encoder() if semantic else None
         for speaker in _SPEAKERS:
             self._profiles[speaker] = _summary(
-                speaker, rows, turns, starts, pairs[speaker]
+                speaker, rows, turns, starts, pairs[speaker], dated=self.dated
             )
 
     @property

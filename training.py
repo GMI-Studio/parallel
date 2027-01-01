@@ -104,7 +104,10 @@ def split(messages, speaker, minimum=MIN_TURNS):
         ):
             raise ValueError("Invalid or duplicate message")
         ids.add(str(msg["id"]))
-        rows.append({key: msg[key] for key in ("timestamp", "speaker", "id", "text")})
+        row = {key: msg[key] for key in ("timestamp", "speaker", "id", "text")}
+        if isinstance(msg.get("replyTo"), str) and msg["replyTo"].strip():
+            row["replyTo"] = msg["replyTo"]
+        rows.append(row)
     rows.sort(key=lambda m: m["timestamp"])
     groups = []
     i = 0
