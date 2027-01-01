@@ -21,6 +21,7 @@ from starlette.formparsers import MultiPartParser
 
 import history
 import simulation as sim
+import transcripts
 from vault import Vault, unlock
 
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -48,13 +49,22 @@ class Start(Styles):
     anchorId: str
     draft: str = Field(default="", max_length=1500)
     topic: str = Field(default="", max_length=1500)
+    intent: str = Field(default="", max_length=300)
     turns: int = Field(default=12, ge=2, le=40)
+
+
+class Retry(Input):
+    branch: int = Field(ge=0, le=2)
 
 
 class Fork(Input):
     branch: int = Field(ge=0, le=2)
     through: int = Field(ge=0, le=40)
     style: Short
+
+
+class Paste(Input):
+    text: Annotated[str, StringConstraints(min_length=1, max_length=1_000_000)]
 
 
 class Commit(Input):
@@ -64,6 +74,10 @@ class Commit(Input):
     consent: StrictBool
     trainingConsent: StrictBool = False
     excluded: list[str] = []
+    flipped: list[str] = []
+    name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)
+    ] | None = None
 
 
 class Edit(Input):
@@ -248,6 +262,68 @@ def create(vault=None, port=7390, runtime=None):
         invalidate(c["id"])
         db.replace(c, **kwargs)
 
+    def calibration_for(c, jobs, speaker):
+        completed = [
+            j
+            for j in jobs
+            if j.get("kind") == "backtest"
+            and j.get("speaker") == speaker
+            and j.get("status") == "completed"
+            and (j.get("report") or {}).get("total", 0) > 0
+        ]
+        if not completed:
+            return None
+        job = max(completed, key=lambda j: j.get("created", 0))
+        report = job["report"]
+        judged = report.get("judged", 0)
+        total = report.get("total", 0)
+        has_active_adapter = any(
+            j.get("kind", "training") == "training"
+            and j.get("speaker") == speaker
+            and j.get("active")
+            and j.get("status") == "completed"
+            for j in jobs
+        )
+        retrieval = (report.get("modes") or {}).get("retrieval") or {}
+        delta_bits = retrieval.get("delta_bits")
+        interval95 = retrieval.get("delta_interval95")
+        wins = report.get("wins")
+        ties = report.get("ties")
+        plain = (
+            total - wins - ties
+            if wins is not None and ties is not None
+            else None
+        )
+        if job.get("revision") != c.get("revision") or has_active_adapter:
+            state = "stale"
+        elif judged < total:
+            state = "pending"
+            wins = ties = plain = delta_bits = interval95 = None
+        elif (
+            total >= 5
+            and wins is not None
+            and plain is not None
+            and wins > plain
+            and delta_bits is not None
+            and delta_bits < 0
+        ):
+            state = "calibrated"
+        else:
+            state = "tested"
+        return dict(
+            jobId=job["id"],
+            speaker=speaker,
+            created=job.get("created", 0),
+            state=state,
+            judged=judged,
+            total=total,
+            wins=wins,
+            ties=ties,
+            plain=plain,
+            deltaBits=delta_bits,
+            interval95=interval95,
+        )
+
     @app.get("/api/state")
     def state():
         return dict(
@@ -256,6 +332,7 @@ def create(vault=None, port=7390, runtime=None):
                 key=lambda c: (c["fictional"], -c["timestamp"]),
             ),
             styles=(db.get("styles", "default") or {}).get("styles", sim.STYLES),
+            presets=sim.PRESETS,
             model="Qwen3 4B · MLX",
             memory="E5 + lexical"
             if history.memory_mode() == "semantic+lexical"
@@ -280,13 +357,23 @@ def create(vault=None, port=7390, runtime=None):
         import training
 
         c = read("conversation", cid)
-        mem = history.Memory(c["messages"])
+        dated = c.get("dated", True)
+        mem = history.Memory(c["messages"], dated=dated)
+        jobs = db.all("job", cid)
         return dict(
             **summary(c),
+            source=c.get("source", "fictional" if c.get("fictional") else "instagram"),
+            dated=dated,
+            me=c.get("me", ""),
             messages=c["messages"],
             profiles={s: mem.profile(s) for s in SPEAKERS},
-            jobs=db.all("job", cid),
-            backtests=training.backtest_info(c["messages"]),
+            jobs=jobs,
+            backtests=(
+                training.backtest_info(c["messages"])
+                if dated
+                else {s: {"eligible": False, "sessions": 0, "replies": 0} for s in SPEAKERS}
+            ),
+            calibration={s: calibration_for(c, jobs, s) for s in SPEAKERS},
             trainingConsent=c["trainingConsent"],
             corrections=c["corrections"],
         )
@@ -303,9 +390,16 @@ def create(vault=None, port=7390, runtime=None):
     def edit(cid: str, data: Edit):
         with lock:
             c = read("conversation", cid)
+            prev_training = bool(c.get("trainingConsent"))
             if data.corrections is not None:
                 c["corrections"] = data.corrections
             if data.trainingConsent is not None:
+                if data.trainingConsent:
+                    require(
+                        c.get("dated", True),
+                        "Undated pastes cannot be used for training.",
+                        422,
+                    )
                 c["trainingConsent"] = data.trainingConsent
                 c["trainingConsentAt"] = now() if data.trainingConsent else None
             wipe = bool(data.excluded)
@@ -317,22 +411,11 @@ def create(vault=None, port=7390, runtime=None):
                 c["blocked"] = sorted(set(c.get("blocked", [])) | excludes)
                 c["corrections"] = {}
             c["revision"] += 1
-            save(c, wipe=wipe, revoke=data.trainingConsent is False)
+            revoke = bool(prev_training and data.trainingConsent is False)
+            save(c, wipe=wipe, revoke=revoke)
             return {"id": cid}
 
-    @app.post("/api/imports/preview")
-    def preview(file: UploadFile):
-        try:
-            threads = history.parse_archive(file.file.read(history.MAX_ARCHIVE + 1))
-        except ValueError as e:
-            raise HTTPException(400, str(e)) from None
-        threads = [
-            t
-            for t in threads
-            if len(t["participants"]) == 2
-            and all(m["sender"] in t["participants"] for m in t["messages"])
-        ]
-        require(threads, "Choose a two-person Instagram conversation.")
+    def store_preview(threads):
         k = uid()
         with lock:
             previews.clear()
@@ -355,10 +438,37 @@ def create(vault=None, port=7390, runtime=None):
                     count=len(t["messages"]),
                     first=t["messages"][0]["timestamp"],
                     last=t["messages"][-1]["timestamp"],
+                    source=t.get("source", "instagram"),
+                    dated=t.get("dated", True),
+                    labelled=t.get("labelled", True),
+                    suggestedSelf=t.get("suggestedSelf", ""),
                 )
                 for t in threads
             ],
         )
+
+    @app.post("/api/imports/paste")
+    def paste(data: Paste):
+        try:
+            thread = transcripts.parse_chat(data.text, pasted=True)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        return store_preview([thread])
+
+    @app.post("/api/imports/preview")
+    def preview(file: UploadFile):
+        try:
+            threads = history.parse_upload(file.file.read(history.MAX_ARCHIVE + 1))
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        threads = [
+            t
+            for t in threads
+            if len(t["participants"]) == 2
+            and all(m["sender"] in t["participants"] for m in t["messages"])
+        ]
+        require(threads, "Choose a two-person conversation.")
+        return store_preview(threads)
 
     @app.get("/api/imports/{key}/{thread_key}")
     def selected(key: str, thread_key: str):
@@ -377,56 +487,90 @@ def create(vault=None, port=7390, runtime=None):
         require(data.consent, "Permission from both participants is required.")
         with lock:
             t = selected(data.key, data.threadKey)
+            dated = t.get("dated", True)
+            if dated:
+                require(
+                    not data.flipped and data.name is None,
+                    "Message flips and custom names are only for undated pastes.",
+                )
             require(data.self in t["participants"], "Select your name.")
             cid = t["key"]
             prev = db.get("conversation", cid)
             prev_consent = prev.get("trainingConsent") if prev else None
-            name = next(n for n in t["participants"] if n != data.self)
+            default_name = next(n for n in t["participants"] if n != data.self)
+            name = data.name if (not dated and data.name is not None) else default_name
             c = prev or dict(
                 id=cid,
                 fictional=False,
+                source=t.get("source", "instagram"),
+                dated=dated,
                 name=name,
                 me=data.self,
                 messages=[],
                 revision=0,
                 corrections={},
             )
-            require(
-                c["me"] == data.self and c["name"] == name,
-                "Speakers changed. Check the selected identities.",
+            if dated:
+                require(
+                    c["me"] == data.self and c["name"] == name,
+                    "Speakers changed. Check the selected identities.",
+                )
+            else:
+                c["me"] = data.self
+                c["name"] = name
+                c["source"] = t.get("source", "paste")
+                c["dated"] = False
+            excluded = set(data.excluded) | (
+                set(c.get("blocked", [])) if dated else set()
             )
-            excluded = set(data.excluded) | set(c.get("blocked", []))
+            flipped = set(data.flipped) if not dated else set()
             new = []
             for row in t["messages"]:
                 if row["id"] not in excluded:
                     m = row.copy()
-                    m["speaker"] = "self" if m.pop("sender") == data.self else "partner"
+                    speaker = "self" if m.pop("sender") == data.self else "partner"
+                    if m["id"] in flipped:
+                        speaker = "partner" if speaker == "self" else "self"
+                    m["speaker"] = speaker
                     new.append(m)
             try:
-                merged = [
-                    m
-                    for m in history.merge_messages(c["messages"], new)
-                    if m["id"] not in excluded
-                ]
+                merged = (
+                    [
+                        m
+                        for m in history.merge_messages(c["messages"], new)
+                        if m["id"] not in excluded
+                    ]
+                    if dated
+                    else new
+                )
             except ValueError:
                 raise HTTPException(
                     422, "Combined history exceeds the message limit."
                 ) from None
             valid_selection(merged)
             changed = bool(prev and merged != c["messages"])
-            wipe = changed and any(m["id"] in excluded for m in c["messages"])
+            wipe = changed and (
+                not dated or any(m["id"] in excluded for m in c["messages"])
+            )
             if changed:
                 c["corrections"] = {}
+            train_consent = data.trainingConsent if dated else False
             c.update(
                 messages=merged,
                 consentAt=now(),
                 blocked=sorted(excluded),
-                trainingConsent=data.trainingConsent,
-                trainingConsentAt=now() if data.trainingConsent else None,
+                trainingConsent=train_consent,
+                trainingConsentAt=now() if train_consent else None,
                 revision=c["revision"] + int(changed or not prev),
             )
-            if not prev or changed or prev_consent != data.trainingConsent:
-                save(c, wipe=wipe, revoke=changed or not data.trainingConsent)
+            if not prev or changed or prev_consent != train_consent:
+                save(
+                    c,
+                    wipe=wipe,
+                    revoke=bool(
+                        changed or (prev_consent and not train_consent)
+                    ),
+                )
             previews.clear()
             return {"id": cid}
 
@@ -447,6 +591,8 @@ def create(vault=None, port=7390, runtime=None):
         def publish():
             with lock:
                 check()
+                if db.get("conversation", cid) is None:
+                    raise sim.Cancelled
                 item["seq"] = item.get("seq", 0) + 1
                 db.put(kind, item)
 
@@ -469,6 +615,10 @@ def create(vault=None, port=7390, runtime=None):
                         for b in item.get("branches", []):
                             if b["status"] in ACTIVE:
                                 b["status"] = "failed"
+                        if kind == "run":
+                            item["summary"] = sim.summarize_lanes(
+                                item["branches"], item.get("baseline")
+                            )
                         publish()
             finally:
                 with lock:
@@ -490,34 +640,72 @@ def create(vault=None, port=7390, runtime=None):
                     b["status"] = "cancelled"
             if kind == "run":
                 item["comparison"] = sim.traceable_comparison(item["branches"])
+                item["summary"] = sim.summarize_lanes(
+                    item["branches"], item.get("baseline")
+                )
             item["seq"] = item.get("seq", 0) + 1
             db.put(kind, item)
         return {"id": item["id"]}
+
+    def active_adapters(c, latest):
+        jobs = [
+            j
+            for j in db.all("job", c["id"])
+            if j.get("kind", "training") == "training"
+            and j.get("active")
+            and j["status"] == "completed"
+            and j.get("report", {}).get("promote") is True
+            and latest
+            and c["trainingConsent"]
+            and review_job(j["id"])["report"]["promote"]
+        ]
+        return jobs, {j["speaker"]: j["id"] for j in jobs}
+
+    def run_worker(run, c, source, latest, jobs):
+        dated = c.get("dated", True)
+
+        def work(publish, check):
+            mem = history.Memory(source, dated=dated)
+            if latest:
+                mem.corrections = c["corrections"]
+            adapters = {
+                j["speaker"]: (read("weights", j["id"]), j["meta"]) for j in jobs
+            }
+            check()
+            runtime.simulate(run, mem, source, adapters, publish, check)
+
+        return work
 
     def launch(data, parent=None, fork=None):
         with lock:
             c = read("conversation", data.conversationId)
             source = prefix(c, data.anchorId)
             latest = len(source) == len(c["messages"])
-            jobs = [
-                j
-                for j in db.all("job", c["id"])
-                if j.get("kind", "training") == "training"
-                and j.get("active")
-                and j["status"] == "completed"
-                and j.get("report", {}).get("promote") is True
+            jobs, versions = active_adapters(c, latest)
+            all_jobs = db.all("job", c["id"])
+            partner_cal = calibration_for(c, all_jobs, "partner")
+            if not (
+                partner_cal
+                and partner_cal["state"] in ("calibrated", "tested")
                 and latest
-                and c["trainingConsent"]
-                and review_job(j["id"])["report"]["promote"]
-            ]
-            versions = {j["speaker"]: j["id"] for j in jobs}
+                and "partner" not in versions
+            ):
+                partner_cal = None
+            baseline = {
+                s: sim.cadence_of([m for m in source if m["speaker"] == s])
+                for s in SPEAKERS
+            }
+            payload = data.model_dump()
+            payload["intent"] = payload.get("intent", "").strip()
             run = dict(
-                **data.model_dump(),
+                **payload,
                 id=uid(),
                 created=now(),
                 seq=0,
                 revision=c["revision"],
                 adapters=versions,
+                calibration=partner_cal,
+                baseline=baseline,
                 status="queued",
                 comparison=[],
                 branches=[dict(status="queued", messages=[]) for _ in range(3)],
@@ -552,18 +740,7 @@ def create(vault=None, port=7390, runtime=None):
                 run["styles"][fork.branch] = fork.style
                 if fork.branch == 0 and not fork.through:
                     run["draft"] = ""
-
-            def work(publish, check):
-                mem = history.Memory(source)
-                if latest:
-                    mem.corrections = c["corrections"]
-                adapters = {
-                    j["speaker"]: (read("weights", j["id"]), j["meta"]) for j in jobs
-                }
-                check()
-                runtime.simulate(run, mem, source, adapters, publish, check)
-
-            return schedule("run", run, work)
+            return schedule("run", run, run_worker(run, c, source, latest, jobs))
 
     @app.post("/api/runs")
     def start(data: Start):
@@ -571,17 +748,57 @@ def create(vault=None, port=7390, runtime=None):
 
     @app.get("/api/runs/{id}")
     def get_run(id: str):
-        return read("run", id)
+        r = read("run", id)
+        if r["status"] not in ACTIVE and "summary" not in r:
+            r = copy.deepcopy(r)
+            r["summary"] = sim.summarize_lanes(r["branches"], r.get("baseline"))
+        return r
 
     @app.post("/api/runs/{id}/cancel")
     def cancel_run(id: str):
         with lock:
-            return cancel("run", get_run(id))
+            return cancel("run", read("run", id))
+
+    @app.post("/api/runs/{id}/retry")
+    def retry_run(id: str, data: Retry):
+        with lock:
+            run = read("run", id)
+            require(
+                run["status"] not in ACTIVE,
+                "Wait for this run to finish.",
+                409,
+            )
+            c = read("conversation", run["conversationId"])
+            source = prefix(c, run["anchorId"])
+            latest = len(source) == len(c["messages"])
+            jobs, versions = active_adapters(c, latest)
+            require(
+                run["revision"] == c["revision"] and versions == run["adapters"],
+                "The chat has changed. Start a new run.",
+                409,
+            )
+            branch = run["branches"][data.branch]
+            require(
+                branch["status"] == "failed",
+                "That lane does not need a retry.",
+                400,
+            )
+            branch["status"] = "queued"
+            branch.pop("error", None)
+            branch.pop("stopReason", None)
+            run.pop("summary", None)
+            run.pop("error", None)
+            run["comparison"] = []
+            run["status"] = "queued"
+            run["seq"] = run.get("seq", 0) + 1
+            return schedule("run", run, run_worker(run, c, source, latest, jobs))
 
     @app.post("/api/runs/{id}/fork")
     def fork_run(id: str, data: Fork):
-        r = get_run(id)
-        return launch(Start(**{k: r[k] for k in Start.model_fields}), r, data)
+        r = read("run", id)
+        return launch(
+            Start(**{k: r[k] for k in Start.model_fields if k in r}), r, data
+        )
 
     @app.get("/api/runs/{id}/comparison")
     def comparison(id: str):
@@ -633,6 +850,11 @@ def create(vault=None, port=7390, runtime=None):
         speaker = job["speaker"]
         backtest = job.get("kind") == "backtest"
         if backtest:
+            require(
+                c.get("dated", True),
+                "This paste has no dates, so replies can't be split for a backtest.",
+                422,
+            )
             available = training.backtest_info(c["messages"])[speaker]
             require(
                 available["eligible"],
@@ -640,6 +862,11 @@ def create(vault=None, port=7390, runtime=None):
                 422,
             )
         else:
+            require(
+                c.get("dated", True),
+                "Undated pastes cannot be used for training.",
+                422,
+            )
             try:
                 training.split(c["messages"], speaker)
             except ValueError as e:

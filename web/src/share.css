@@ -1,0 +1,46 @@
+/* Prefixed with dialog.share-sheet: component CSS loads before style.css. */
+dialog.share-sheet {
+  width: min(900px, 94vw);
+}
+dialog.share-sheet .share-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(220px, 1fr);
+  gap: 28px;
+  align-items: start;
+}
+dialog.share-sheet canvas {
+  display: block;
+  max-width: 100%;
+  max-height: calc(90dvh - 150px);
+  margin: 0 auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+dialog.share-sheet .share-options {
+  min-width: 0;
+}
+dialog.share-sheet .check {
+  margin: 0 0 14px;
+}
+dialog.share-sheet .field {
+  margin: 0 0 20px 27px;
+}
+dialog.share-sheet .actions {
+  justify-content: flex-end;
+  gap: 18px;
+}
+dialog.share-sheet .actions button:first-child:not(.primary) {
+  margin-right: auto;
+}
+@media (max-width: 700px) {
+  dialog.share-sheet .share-body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+  dialog.share-sheet canvas {
+    max-height: 46dvh;
+  }
+  dialog.share-sheet .field input {
+    font-size: 16px;
+  }
+}

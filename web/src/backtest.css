@@ -591,3 +591,13 @@
     padding: 10px 0;
   }
 }
+.handoff {
+  margin: 20px 0;
+  text-align: center;
+}
+.handoff .primary {
+  width: 100%;
+  min-height: 49px;
+  white-space: normal;
+  margin-bottom: 8px;
+}

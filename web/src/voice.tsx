@@ -1,5 +1,12 @@
+import { useId, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
-import { type Conversation, type Branch, turnGroups } from "./model";
+import {
+  active,
+  type Conversation,
+  type Branch,
+  turnGroups,
+} from "./model";
+import { Busy } from "./ui";
 
 const traits = [
   "Warmth",
@@ -41,16 +48,17 @@ export function pack({
 export function Voice({
   value,
   change,
-  initial,
+  start,
   caption,
   index,
 }: {
   value: string;
   change: (s: string) => void;
-  initial: boolean;
+  start?: ReactNode;
   caption: string;
   index: number;
 }) {
+  const id = useId();
   const settings = unpack(value);
   const { description, scales, examples } = settings;
   function set(delta: Partial<typeof settings>) {
@@ -58,19 +66,20 @@ export function Voice({
   }
   return (
     <div className="voice">
-      <label className="field">
-        <span>
+      <div className="field">
+        <label htmlFor={id}>
           <span className={"index n" + index}>{index + 1}</span> {caption}
-        </span>
+        </label>
+        {start}
         <textarea
+          id={id}
           rows={3}
-          autoFocus={initial}
           required
           maxLength={500}
           value={description}
           onChange={(e) => set({ description: e.target.value })}
         />
-      </label>
+      </div>
       <details>
         <summary>
           Adjust voice <ChevronDown size={14} />
@@ -158,5 +167,57 @@ export function Sources({
         );
       })}
     </section>
+  );
+}
+
+/** One line on how far the partner's voice has been checked against real replies. */
+export function VoiceStatus({
+  contact,
+  open,
+}: {
+  contact: Conversation;
+  open: (jobId: string) => void;
+}) {
+  const name = contact.name;
+  const job = contact.jobs?.find(
+    (j) =>
+      j.kind === "backtest" && j.speaker === "partner" && active(j.status),
+  );
+  const test = contact.calibration?.partner;
+  let tone = "untested",
+    target = "",
+    text: ReactNode;
+  if (job) {
+    target = job.id;
+    text = `Backtesting ${name}’s voice`;
+  } else if (!test) {
+    if (contact.dated === false || !contact.backtests?.partner?.eligible)
+      return null;
+    text = `Backtest ${name}’s voice →`;
+  } else if (test.state === "pending") {
+    const left = test.total - test.judged;
+    target = test.jobId;
+    text = `${left} blind ${left === 1 ? "pick" : "picks"} left for ${name}’s voice →`;
+  } else if (test.state === "stale") {
+    text = "Chat changed since the last voice test. Test again →";
+  } else {
+    tone = test.state;
+    target = test.jobId;
+    text = (
+      <>
+        <strong>Voice {test.state}</strong> · {test.wins} of {test.total} blind{" "}
+        {test.total === 1 ? "pick" : "picks"}
+      </>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className={"voice-status " + tone}
+      onClick={() => open(target)}
+    >
+      {job ? <Busy /> : <i aria-hidden />}
+      <span>{text}</span>
+    </button>
   );
 }

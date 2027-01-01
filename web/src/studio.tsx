@@ -1,7 +1,24 @@
 import { Indicator } from "./indicator";
 import { Motif } from "./motif";
-import { Voice, Sources, unpack } from "./voice";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Voice, VoiceStatus, Sources, unpack } from "./voice";
+import {
+  PresetMenu,
+  StartFrom,
+  choosePreset,
+  describe,
+  presetList,
+} from "./presets";
+import { Compare } from "./compare";
+import { CopyReply } from "./copy";
+import { ShareCard } from "./share";
+import { caption, laneName, rerunInput } from "./verdict";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import {
   ArrowDown,
   ArrowUpRight,
@@ -11,21 +28,23 @@ import {
   GitFork,
   MessageCircle,
   Plus,
+  RotateCcw,
+  Share2,
   SlidersHorizontal,
   Square,
+  X,
 } from "lucide-react";
 import {
   type Conversation,
   type Run,
   type Branch,
   type Line,
-  LANES,
+  type Preset,
   active,
   api,
   asError,
   runUrl,
   visibleTurns,
-  evidence,
   messageEnd,
   startInput,
   turnGroups,
@@ -36,6 +55,12 @@ import { Modal, IconButton, ErrorLine, Busy } from "./ui";
 import { Anchor, Bubbles, History } from "./history";
 
 type Play = (path: string, input: unknown) => Promise<void>;
+const GOALS = [
+  "Ask them out",
+  "Reschedule",
+  "Keep the banter going",
+  "Recover a dry text",
+];
 
 export function Compose({
   hidden,
@@ -45,7 +70,15 @@ export function Compose({
   play,
   working,
   initialAnchor,
+  presets,
+  focusGoal,
+  goalFocused,
+  openBacktest,
 }: {
+  presets?: Preset[];
+  focusGoal?: boolean;
+  goalFocused?: () => void;
+  openBacktest: (jobId: string) => void;
   contact: Conversation;
   styles: string[];
   saveStyles: (styles: string[]) => Promise<void>;
@@ -65,6 +98,17 @@ export function Compose({
   const [custom, setCustom] = useState(styles);
   const [editing, setEditing] = useState<number | null>(null);
   const [error, setError] = useState("");
+  const [intent, setIntent] = useState("");
+  const goal = useRef<HTMLInputElement>(null);
+  const voices = presetList(presets);
+  // Arriving from a backtest: reply to the latest message, starting at the goal.
+  useEffect(() => {
+    if (!focusGoal || hidden) return;
+    setAnchorId(undefined);
+    setTopic(null);
+    goal.current?.focus();
+    goalFocused?.();
+  }, [focusGoal, hidden]);
   const selected = !!anchor && anchor.id !== contact.messages.at(-1)?.id;
   const exact = !!draft.trim();
   const submit = () => {
@@ -76,6 +120,7 @@ export function Compose({
         anchorId: anchor?.id ?? "",
         topic: topic || "",
         draft,
+        intent,
         styles: custom,
         turns,
       });
@@ -84,6 +129,9 @@ export function Compose({
     } catch (e) {
       setError(asError(e));
     }
+  };
+  const runKeys = (e: KeyboardEvent) => {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !working) submit();
   };
   if (hidden) return null;
   return (
@@ -102,6 +150,7 @@ export function Compose({
               </>
             )}
           </h1>
+          <VoiceStatus contact={contact} open={openBacktest} />
           <div className="control-top">
             <div className="modes">
               <button
@@ -152,6 +201,46 @@ export function Compose({
               onChange={(e) => setTopic(e.target.value)}
             />
           )}
+          <div className="goal">
+            <label htmlFor="goal">Goal</label>
+            <input
+              id="goal"
+              ref={goal}
+              value={intent}
+              maxLength={300}
+              autoComplete="off"
+              placeholder="What are you going for? (optional)"
+              onChange={(e) => setIntent(e.target.value)}
+              onKeyDown={runKeys}
+            />
+            {intent && (
+              <IconButton
+                label="Clear goal"
+                onClick={() => {
+                  setIntent("");
+                  goal.current?.focus();
+                }}
+              >
+                <X />
+              </IconButton>
+            )}
+          </div>
+          {!intent && (
+            <div className="goal-ideas">
+              {GOALS.map((idea) => (
+                <button
+                  type="button"
+                  key={idea}
+                  onClick={() => {
+                    setIntent(idea);
+                    goal.current?.focus();
+                  }}
+                >
+                  {idea}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="composer">
             <textarea
               aria-label="Exact first reply"
@@ -160,10 +249,7 @@ export function Compose({
               rows={1}
               placeholder="Optional first reply…"
               onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !working)
-                  submit();
-              }}
+              onKeyDown={runKeys}
             />
             <button
               className="primary"
@@ -174,30 +260,48 @@ export function Compose({
             </button>
           </div>
           <div className="style-row">
-            {custom.map((style, i) => (
-              <button
-                key={i}
-                onClick={() => setEditing(i)}
-                title={
-                  i === 0 && exact ? "Use my draft, then my profile" : style
-                }
-              >
-                <Motif i={i} />
-                <span className="voice-description">
-                  <span>{i === 0 && exact ? "Me" : caption(style, i)}</span>
-                  <small>
-                    {i === 0 && exact
-                      ? "Start with your draft"
-                      : unpack(style)
-                          .description.split(/\s+[—–-]\s+/)
-                          .slice(1)
-                          .join(" ")
-                          .split(".")[0]}
-                  </small>
-                </span>
-                <Edit3 />
-              </button>
-            ))}
+            {custom.map((style, i) => {
+              const name = i === 0 && exact ? "Me" : caption(style, i);
+              return (
+                <div className="style-item" key={i}>
+                  <button
+                    type="button"
+                    className="style-pick"
+                    popoverTarget={"presets-" + i}
+                    aria-haspopup="menu"
+                    title={
+                      i === 0 && exact ? "Use my draft, then my profile" : style
+                    }
+                  >
+                    <Motif i={i} />
+                    <span className="voice-description">
+                      <span>{name}</span>
+                      <small>
+                        {i === 0 && exact
+                          ? "Start with your draft"
+                          : describe(style)}
+                      </small>
+                    </span>
+                  </button>
+                  <IconButton
+                    label={"Edit " + name}
+                    onClick={() => setEditing(i)}
+                  >
+                    <Edit3 />
+                  </IconButton>
+                  <PresetMenu
+                    id={"presets-" + i}
+                    label={"Voice for lane " + (i + 1)}
+                    style={style}
+                    presets={voices}
+                    pick={(preset) =>
+                      setCustom((now) => choosePreset(now, i, preset))
+                    }
+                    edit={() => setEditing(i)}
+                  />
+                </div>
+              );
+            })}
           </div>
           {exact && (
             <small className="draft-note">
@@ -212,6 +316,7 @@ export function Compose({
           initial={custom}
           turns={turns}
           which={editing}
+          presets={voices}
           draft={exact}
           saveStyles={saveStyles}
           done={(s, n) => {
@@ -226,22 +331,17 @@ export function Compose({
   );
 }
 
-export function caption(style: string, i: number) {
-  const raw = unpack(style)
-    .description.split(/\s+[—–-]\s+/)[0]
-    .trim();
-  return raw ? (raw.length > 25 ? raw.slice(0, 23) + "…" : raw) : LANES[i];
-}
-
 export function StyleSheet({
   initial,
   turns,
   which,
+  presets,
   draft,
   saveStyles,
   done,
   close,
 }: {
+  presets: Preset[];
   initial: string[];
   turns: number;
   which: number;
@@ -255,9 +355,19 @@ export function StyleSheet({
   const [persist, setPersist] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const form = useRef<HTMLFormElement>(null);
+  // Runs after the dialog opens, so the chosen lane can take focus.
+  useEffect(() => {
+    const target =
+      which < 3
+        ? form.current?.querySelectorAll("textarea:not([placeholder])")[which]
+        : form.current?.querySelector("#turns");
+    (target as HTMLElement | undefined)?.focus();
+  }, []);
   return (
     <Modal title="Run settings" lock={saving} onClose={close}>
       <form
+        ref={form}
         onSubmit={async (e) => {
           e.preventDefault();
           setSaving(true);
@@ -276,7 +386,6 @@ export function StyleSheet({
         <div className="turn-input">
           <label htmlFor="turns">Turns per lane</label>
           <input
-            autoFocus={which === 3}
             type="number"
             id="turns"
             required
@@ -294,8 +403,16 @@ export function StyleSheet({
           <Voice
             key={i}
             value={s}
-            initial={which === i}
             index={i}
+            start={
+              <StartFrom
+                value={s}
+                presets={presets}
+                pick={(preset) =>
+                  setValues((now) => choosePreset(now, i, preset))
+                }
+              />
+            }
             caption={
               i === 0 && draft ? "Replaced by Me for this draft" : caption(s, i)
             }
@@ -336,10 +453,6 @@ export function StyleSheet({
   );
 }
 
-function heading(i: number, run: Run) {
-  if (run.fork?.branch !== i && i === 0 && run.draft) return "Me";
-  return caption(run.styles[i] || "", i);
-}
 type Focus = { branch: number; id: string };
 function Lane({
   run,
@@ -352,7 +465,11 @@ function Lane({
   live,
   chosen,
   name,
+  working,
+  retry,
 }: {
+  working: boolean;
+  retry: () => void;
   run: Run;
   index: number;
   branch: Branch;
@@ -383,16 +500,16 @@ function Lane({
   return (
     <section
       className={"lane" + (chosen ? " selected" : "")}
-      aria-label={heading(index, run)}
+      aria-label={laneName(run, index)}
     >
       <div className="lane-head">
         <button onClick={openStyle} className="lane-name">
           <Motif i={index} />
-          <h2>{heading(index, run)}</h2>
+          <h2>{laneName(run, index)}</h2>
         </button>
         {canFork && (
           <IconButton
-            label={"Fork " + heading(index, run)}
+            label={"Fork " + laneName(run, index)}
             onClick={() => chooseFork(forkStart(branch, through))}
           >
             <GitFork />
@@ -403,6 +520,7 @@ function Lane({
         ref={column}
         role="log"
         tabIndex={0}
+        data-copy-scope
         className="lane-body scroll"
         onScroll={(e) => {
           const v = e.currentTarget;
@@ -420,6 +538,7 @@ function Lane({
           return (
             <div
               key={m.id}
+              data-turn={turn}
               ref={highlight ? pointer : undefined}
               className={
                 "turn" +
@@ -442,6 +561,14 @@ function Lane({
                   </IconButton>
                 )}
               </div>
+              {turn === 1 && endOfTurn && m.speaker === "self" && (
+                <CopyReply
+                  text={messages
+                    .filter((line, k) => (line.turn ?? k + 1) === 1)
+                    .map((line) => line.text)
+                    .join("\n")}
+                />
+              )}
               {lastShared && <div className="date">New path</div>}
             </div>
           );
@@ -453,7 +580,25 @@ function Lane({
             <i />
           </span>
         )}
-        {branch.error && <ErrorLine error={branch.error} />}
+        {branch.status === "failed" ? (
+          <div className="lane-failed">
+            <span>This lane stopped early.</span>
+            <button
+              type="button"
+              disabled={live || working}
+              onClick={() => {
+                // The button goes away once the lane restarts.
+                column.current?.focus();
+                retry();
+              }}
+            >
+              <RotateCcw />
+              Retry lane
+            </button>
+          </div>
+        ) : (
+          branch.error && <ErrorLine error={branch.error} />
+        )}
       </div>
       {paused && (
         <IconButton
@@ -498,7 +643,13 @@ export function Arena({
   const [info, setInfo] = useState<number | null>(null);
   const [style, setStyle] = useState("");
   const [parent, setParent] = useState<Run>();
+  const [sharing, setSharing] = useState(false);
   const live = active(run.status);
+  const shareReady =
+    !live &&
+    run.branches.every((b) =>
+      b.messages.some((m, i) => (m.turn ?? i + 1) === 1),
+    );
   const max = messageEnd(run);
   const anchor = contact.messages.find((m) => m.id === run.anchorId);
   useEffect(() => {
@@ -521,6 +672,9 @@ export function Arena({
       <ErrorLine error={run.error || ""} />
       <Anchor contact={contact} anchor={anchor}>
         {run.topic && <span className="excerpt topic-name">{run.topic}</span>}
+        {run.intent && (
+          <span className="excerpt anchor-goal">Goal: {run.intent}</span>
+        )}
         {run.fork && (
           <button onClick={() => openRun(run.fork!.parent)}>Original ↗</button>
         )}
@@ -532,7 +686,7 @@ export function Arena({
             aria-pressed={i === index}
             onClick={() => setIndex(i)}
           >
-            {heading(i, run)}
+            {laneName(run, i)}
           </button>
         ))}
         <Indicator selected={index} />
@@ -549,6 +703,10 @@ export function Arena({
             through={through}
             focus={focus}
             name={contact.name}
+            working={working}
+            retry={() =>
+              void play(runUrl(run.id) + "/retry", { branch: i })
+            }
             openStyle={() => setInfo(i)}
             chooseFork={(n) => {
               setStyle(run.styles[i]);
@@ -582,6 +740,23 @@ export function Arena({
           Latest
           <ChevronsRight />
         </button>
+        <button
+          type="button"
+          className="share-run"
+          aria-label="Share card"
+          disabled={!shareReady}
+          title={
+            shareReady
+              ? "Share card"
+              : live
+                ? "Waiting for the run to finish"
+                : "Retry the stopped lane first"
+          }
+          onClick={() => setSharing(true)}
+        >
+          <Share2 />
+          <span>Share card</span>
+        </button>
         {live ? (
           <button className="dark-button" disabled={working} onClick={onCancel}>
             <Square fill="currentColor" />
@@ -599,7 +774,7 @@ export function Arena({
         )}
       </div>
       {info !== null && (
-        <Modal title={heading(info, run)} onClose={() => setInfo(null)}>
+        <Modal title={laneName(run, info)} onClose={() => setInfo(null)}>
           <p>
             {info === 0 && run.draft && run.fork?.branch !== 0
               ? "Your exact reply, continued in your voice."
@@ -681,94 +856,27 @@ export function Arena({
         </Modal>
       )}
       {review && (
-        <Modal
-          title="Compare"
-          extra="comparison"
+        <Compare
+          run={run}
+          contact={contact}
+          parent={parent}
+          working={working}
+          shareReady={shareReady}
           onClose={() => setReview(false)}
-        >
-          <small>
-            Simulated conversations. Choose a quote to see its context.
-          </small>
-          <div className="readings">
-            {run.branches.map((b, i) => {
-              const mine = turnGroups(b).filter((m) => m.speaker === "self");
-              const words = mine.reduce(
-                (n, m) => n + m.text.trim().split(/\s+/).length,
-                0,
-              );
-              const seen = new Set<string>();
-              return (
-                <section key={i}>
-                  <h3>{heading(i, run)}</h3>
-                  <small>
-                    {mine.length
-                      ? Math.round((words / mine.length) * 10) / 10 +
-                        " words per outgoing turn"
-                      : "No outgoing turns"}
-                  </small>
-                  {run.comparison
-                    ?.filter((c) => c.branch === i)
-                    .map((note, j) => (
-                      <div key={j}>
-                        <p>{note.text}</p>
-                        {evidence(b, note.ids || [])
-                          .filter((m) => {
-                            if (seen.has(m.id)) return false;
-                            seen.add(m.id);
-                            return true;
-                          })
-                          .map((m) => (
-                            <button
-                              key={m.id}
-                              className="quote"
-                              onClick={() => jump(i, m)}
-                            >
-                              <span>Turn {m.turn} ↗</span>
-                              {m.text}
-                            </button>
-                          ))}
-                      </div>
-                    ))}
-                  {!run.comparison?.some((c) => c.branch === i) && (
-                    <p>No review available.</p>
-                  )}
-                </section>
-              );
-            })}
-          </div>
-          {run.fork && parent && (
-            <div className="pair">
-              <h3>After turn {run.fork.through}</h3>
-              <div className="split">
-                <strong>Original</strong>
-                <strong>New path</strong>
-              </div>
-              {Array.from(
-                {
-                  length: Math.max(
-                    0,
-                    Math.max(
-                      turnGroups(parent.branches[run.fork.branch]).length,
-                      turnGroups(run.branches[run.fork.branch]).length,
-                    ) - run.fork.through,
-                  ),
-                },
-                (_, j) => {
-                  const n = j + run.fork!.through,
-                    i = run.fork!.branch;
-                  return (
-                    <div className="split" key={n}>
-                      <span>
-                        {turnGroups(parent.branches[i])[n]?.text || "—"}
-                      </span>
-                      <span>{turnGroups(run.branches[i])[n]?.text || "—"}</span>
-                    </div>
-                  );
-                },
-              )}
-            </div>
-          )}
-        </Modal>
+          onJump={jump}
+          onShare={() => setSharing(true)}
+          onRunAgain={() => {
+            setReview(false);
+            void play("/api/runs", rerunInput(run));
+          }}
+        />
+      )}
+      {sharing && (
+        <ShareCard
+          run={run}
+          contact={contact}
+          onClose={() => setSharing(false)}
+        />
       )}
     </>
   );

@@ -1,4 +1,11 @@
-import type { Conversation, Job, Line, Review, Speaker } from "./model";
+import type {
+  Calibration,
+  Conversation,
+  Job,
+  Line,
+  Review,
+  Speaker,
+} from "./model";
 
 export type Snapshot = {
   bits_per_token?: number;
@@ -181,4 +188,58 @@ export function valueText(value: number, key: (typeof metrics)[number]["key"]) {
   return key === "length_error"
     ? Number(value.toFixed(2)).toString()
     : Number((value * 100).toFixed(1)) + "%";
+}
+
+/** What the finished test means for the next run. Never claims more than it showed. */
+export function handoff(
+  name: string,
+  job: { id: string; created: number; speaker: Speaker },
+  report: BacktestReport,
+  latest?: Calibration | null,
+) {
+  const votes = totals(report);
+  if (!votes) return null;
+  const scores = report.modes.retrieval;
+  const range = scores.delta_interval95;
+  const line = (action: string, ...notes: string[]) => ({
+    action,
+    note: [
+      ...notes,
+      range && range[0] <= 0 && range[1] >= 0
+        ? "Too few replies to rule out chance."
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" "),
+  });
+  if (job.speaker === "self") return line("Write your next reply →");
+  const plain = `Test next reply with ${name}’s voice →`;
+  if (
+    latest &&
+    (latest.jobId === job.id
+      ? latest.state === "stale"
+      : latest.created > job.created)
+  )
+    return line(plain, "The chat or voice test has changed since this result.");
+  const delta = scores.delta_bits;
+  if (votes.wins <= votes.plain && delta != null && delta < 0)
+    return line(
+      plain,
+      "You picked the plain model more often, though Parallel scored closer to the real replies.",
+    );
+  if (votes.wins <= votes.plain || (delta != null && delta >= 0))
+    return line(
+      plain,
+      "The plain model did as well or better here. Read runs with that in mind.",
+    );
+  if (delta == null) return line(plain);
+  if (report.total < 5)
+    return line(
+      plain,
+      "Fewer than 5 blind picks, so it is not marked calibrated.",
+    );
+  return line(
+    `Test next reply with ${name}’s calibrated voice →`,
+    "Runs use this same voice: profile plus memory.",
+  );
 }

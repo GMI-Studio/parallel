@@ -19,6 +19,7 @@ for c in chats:
         timestamp=c["messages"][-1]["timestamp"],
         jobs=[],
     )
+maya = next(c for c in chats if c["id"] == "maya")
 chats[-1]["messages"] = chats[-1]["messages"][:2]
 chats[-1]["count"] = 2
 index = dict(
@@ -106,6 +107,7 @@ def respond(route):
             conversationId="maya", speaker="partner", limit=8, repeats=2
         )
         job.update(status="running", progress=dict(stage="base", step=1, total=6))
+        maya["jobs"] = [job]  # the real conversation lists its jobs
         response = dict(id=job["id"])
     elif path.endswith("/review"):
         if req.method == "POST":
@@ -134,6 +136,9 @@ with sync_playwright() as pw:
     def button(name):
         return p.get_by_role("button", name=name, exact=True)
 
+    def contact(name):
+        p.locator(".contact").filter(has_text=name).first.click()
+
     def shot(name):
         p.evaluate("document.fonts.ready")
         p.screenshot(path=OUT / (name + ".png"), animations="disabled")
@@ -142,12 +147,13 @@ with sync_playwright() as pw:
 
     try:
         p.goto("http://127.0.0.1:5179/")
+        contact("Maya")
         p.locator(".anchored").wait_for()
         shot("chat")
         p.get_by_label("Exact first reply").fill("let’s try saturday")
         button("Backtest").click()
         shot("setup")
-        assert chats[0]["last"] not in p.locator("body").inner_text()
+        assert maya["last"] not in p.locator("body").inner_text()
         button("Chat").click()
         expect(p.get_by_label("Exact first reply")).to_have_value("let’s try saturday")
         button("Backtest").click()
@@ -155,7 +161,7 @@ with sync_playwright() as pw:
         button("Backtest").click()
         expect(button("Start backtest")).to_be_disabled()
         shot("short")
-        p.locator(".contact").first.click()
+        contact("Maya")
         button("Backtest").click()
         button("Start backtest").click()
         button("Cancel backtest").wait_for()
@@ -166,7 +172,7 @@ with sync_playwright() as pw:
         button("Cancel backtest").wait_for()
         job.update(status="completed", report=report)
         button("Tie").wait_for()
-        assert chats[0]["last"] not in p.locator("body").inner_text()
+        assert maya["last"] not in p.locator("body").inner_text()
         assert not p.locator(".results").count()
         shot("blind")
         p.set_viewport_size(dict(width=390, height=844))
@@ -194,6 +200,10 @@ with sync_playwright() as pw:
         shot("dark-results")
         p.set_viewport_size(dict(width=320, height=568))
         shot("small-results")
+        # One tied pick is never offered as calibrated, and the CTA lands on Goal.
+        button("Test next reply with Maya’s voice →").click()
+        expect(p.get_by_label("Goal", exact=True)).to_be_focused()
+        assert not errors, errors
         print("Passed offline browser contract:", len(requests), "fixture requests")
     except Exception:
         print(errors, requests)
