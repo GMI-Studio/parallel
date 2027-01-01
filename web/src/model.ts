@@ -1,4 +1,34 @@
 export type Speaker = "self" | "partner";
+export type Source = "fictional" | "instagram" | "whatsapp" | "paste";
+export type Preset = { id: string; name: string; style: string };
+export type Calibration = {
+  jobId: string;
+  speaker: Speaker;
+  created: number;
+  state: "pending" | "tested" | "calibrated" | "stale";
+  judged: number;
+  total: number;
+  wins: number | null;
+  ties: number | null;
+  plain: number | null;
+  deltaBits: number | null;
+  interval95: [number, number] | null;
+};
+export type Standout = "plan" | "questions" | "length" | "turns";
+export type Words = { median: number | null; usual: number | null };
+export type LaneSummary = {
+  turns: number;
+  partnerQuestions: { count: number; ids: string[] };
+  plan: {
+    state: "none" | "mentioned" | "agreed" | "declined";
+    label: string;
+    ids: string[];
+  };
+  selfWords: Words;
+  partnerWords: Words;
+  ending: { reason: string; by: Speaker | null };
+  standouts: Standout[];
+};
 export type Line = {
   id: string;
   speaker: Speaker;
@@ -25,6 +55,7 @@ export type Status =
 export type Index = {
   conversations: Contact[];
   styles: string[];
+  presets?: Preset[];
   model: string;
   memory: string;
   runs: {
@@ -94,6 +125,10 @@ export type Conversation = Contact & {
   messages: Line[];
   profiles: Record<Speaker, Profile>;
   trainingConsent: boolean;
+  source?: Source;
+  dated?: boolean;
+  me?: string;
+  calibration?: Record<Speaker, Calibration | null>;
   jobs?: Job[];
   backtests?: Record<
     Speaker,
@@ -115,6 +150,10 @@ export type Thread = {
   count: number;
   first: number;
   last: number;
+  source?: Source;
+  dated?: boolean;
+  labelled?: boolean;
+  suggestedSelf?: string;
 };
 export type Preview = { key: string; threads: Thread[] };
 export type Candidate = {
@@ -128,6 +167,7 @@ export type RunInput = {
   anchorId: string;
   topic: string;
   draft: string;
+  intent?: string;
   styles: string[];
   turns: number;
 };
@@ -135,6 +175,7 @@ export type Branch = {
   status: string;
   messages: Line[];
   error?: string;
+  stopReason?: string;
   evidence?: Record<number, { mode: string; examples: string[][] }>;
 };
 export type Run = RunInput & {
@@ -143,6 +184,8 @@ export type Run = RunInput & {
   error?: string;
   branches: Branch[];
   comparison: { branch: number; text: string; ids: string[] }[];
+  calibration?: Calibration | null;
+  summary?: LaneSummary[];
   fork?: { parent: string; branch: number; through: number };
 };
 export const LANES = ["Nonchalant", "Kind & outgoing", "Direct"];
@@ -172,6 +215,7 @@ export function startInput(input: RunInput) {
     styles: input.styles.map((s) => s.trim()),
     topic: input.topic.trim(),
     draft: input.draft.trim() ? input.draft : "",
+    intent: input.intent?.trim() ?? "",
   };
 }
 export function visibleTurns(branch: Branch, through: number | null) {
