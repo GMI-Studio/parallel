@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { active, api, runUrl, type Run } from "./model";
 
-export function useRun(id: string, finished: () => void) {
+// A retry keeps the run ID, so `epoch` is what reopens the closed stream.
+export function useRun(id: string, finished: () => void, epoch = 0) {
   const [state, setState] = useState<{
     id: string;
     data?: Run;
@@ -77,6 +78,6 @@ export function useRun(id: string, finished: () => void) {
       controller.abort();
       clearTimeout(retry);
     };
-  }, [id, finished]);
+  }, [id, finished, epoch]);
   return state.id === id ? state : { id };
 }

@@ -69,6 +69,9 @@ with sync_playwright() as pw:
         expect(p.locator(".loss-values strong").last).to_have_text(
             f"{real:.3f}", timeout=60000
         )
+        expect(p.locator(".handoff .primary")).to_have_text(
+            "Test next reply with Maya’s voice →"
+        )
         capture("backtest")
         p.wait_for_timeout(1400)
         p.reload()

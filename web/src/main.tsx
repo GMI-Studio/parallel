@@ -19,6 +19,7 @@ import {
   asError,
   chatUrl,
   runUrl,
+  jobUrl,
   when,
   type Conversation,
   type Speaker,
@@ -114,7 +115,29 @@ function App() {
       setError(asError(e));
     }
   }, []);
-  const current = useRun(run, index);
+  const [epoch, setEpoch] = useState(0);
+  const [focusGoal, setFocusGoal] = useState(false);
+  const current = useRun(run, index, epoch);
+  // Votes change a conversation's calibration, which only a refetch picks up.
+  const wasTesting = useRef(false);
+  useEffect(() => {
+    if (wasTesting.current && !testing) setRevision((v) => v + 1);
+    wasTesting.current = testing;
+  }, [testing]);
+  const unfinished = testing
+    ? undefined
+    : chat?.jobs?.find((j) => j.kind === "backtest" && active(j.status))?.id;
+  useEffect(() => {
+    if (!unfinished) return;
+    const t = setInterval(() => {
+      api<BacktestJob>(jobUrl(unfinished))
+        .then((job) => {
+          if (!active(job.status)) setRevision((v) => v + 1);
+        })
+        .catch(() => {});
+    }, 3000);
+    return () => clearInterval(t);
+  }, [unfinished]);
   useEffect(() => {
     if (state)
       history.replaceState(
@@ -166,6 +189,7 @@ function App() {
     setTesting(false);
     select("");
     setAnchor(anchor);
+    setFocusGoal(false);
     setRun(run);
     setId(id);
     setError("");
@@ -182,7 +206,10 @@ function App() {
     setWorking(true);
     try {
       const res = await api<{ id: string }>(path, "POST", input);
-      if (!path.endsWith("/cancel")) setRun(res.id);
+      if (!path.endsWith("/cancel")) {
+        setRun(res.id);
+        setEpoch((n) => n + 1);
+      }
       await index();
     } catch (e) {
       setError(asError(e));
@@ -209,6 +236,13 @@ function App() {
   const close = () => {
     setPanel("");
     setTrainingSpeaker(undefined);
+  };
+  const applyVoice = () => {
+    setRun("");
+    select("");
+    setAnchor("");
+    setTesting(false);
+    setFocusGoal(true);
   };
   return (
     <div
@@ -333,9 +367,11 @@ function App() {
                   <small>
                     {run && !testing
                       ? "Simulation"
-                      : chat.fictional
-                        ? "Fictional"
-                        : "Imported"}{" "}
+                      : chat.dated === false
+                        ? "Pasted"
+                        : chat.fictional
+                          ? "Fictional"
+                          : "Imported"}{" "}
                     · {chat.count} messages
                   </small>
                 </div>
@@ -393,6 +429,7 @@ function App() {
             change={updateJob}
             selection={selection}
             select={select}
+            onUse={applyVoice}
           />
         )}
         {!id ? (
@@ -423,6 +460,13 @@ function App() {
             initialAnchor={anchor || undefined}
             contact={chat}
             styles={state.styles}
+            presets={state.presets}
+            focusGoal={focusGoal}
+            goalFocused={() => setFocusGoal(false)}
+            openBacktest={(jobId) => {
+              setTesting(true);
+              select(jobId);
+            }}
             play={play}
             working={working}
             saveStyles={async (styles) => {

@@ -44,6 +44,8 @@ export function History({
   const pinned = useRef(true);
   const selected = useRef<HTMLButtonElement>(null);
   const anchorIndex = contact.messages.findIndex((m) => m.id === anchor?.id);
+  // Undated pastes carry made-up timestamps; never show them.
+  const dated = contact.dated !== false;
   const search = query.trim().toLocaleLowerCase();
   const index = search
     ? contact.messages.filter((m) =>
@@ -157,7 +159,7 @@ export function History({
           {rows.map((m, i) => {
             const chosen = m.id === anchor?.id;
             const self = m.speaker === "self";
-            const date = when(m.timestamp),
+            const date = dated ? when(m.timestamp) : "",
               prev = rows[i - 1];
             const split = date && (!prev || date !== when(prev.timestamp));
             const later = !search && i + base > anchorIndex;
@@ -197,7 +199,7 @@ export function History({
                       <CornerDownRight size={14} />
                     )}
                   </span>
-                  <time>{when(m.timestamp, true)}</time>
+                  {dated && <time>{when(m.timestamp, true)}</time>}
                 </button>
               </div>
             );

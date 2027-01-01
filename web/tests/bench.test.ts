@@ -6,6 +6,7 @@ import {
   totals,
   signedBits,
   valueText,
+  handoff,
   type BacktestReport,
 } from "../src/bench";
 import type { Line, Speaker } from "../src/model";
@@ -116,4 +117,73 @@ test("show percent and absolute metrics with distinct units", () => {
   assert.equal(signedBits(-0.21312), "-0.213");
   assert.equal(signedBits(0.4), "+0.400");
   assert.equal(signedBits(-0.00001), "0.000");
+});
+
+function finished(
+  wins: number,
+  total: number,
+  delta: number,
+  range: [number, number] | null = [-3, -1],
+) {
+  return {
+    total,
+    judged: total,
+    wins,
+    ties: 0,
+    modes: {
+      retrieval: { delta_bits: delta, delta_interval95: range },
+    },
+  } as unknown as BacktestReport;
+}
+const job = { id: "j", created: 100, speaker: "partner" as const };
+test("only a clear majority with lower loss is offered as calibrated", () => {
+  assert.deepEqual(handoff("Cleo", job, finished(6, 8, -1.2)), {
+    action: "Test next reply with Cleo’s calibrated voice →",
+    note: "Runs use this same voice: profile plus memory.",
+  });
+  // Fewer picks, or a tie, while the score still favors Parallel.
+  for (const report of [finished(3, 8, -1.2), finished(4, 8, -1.2)])
+    assert.deepEqual(handoff("Cleo", job, report), {
+      action: "Test next reply with Cleo’s voice →",
+      note: "You picked the plain model more often, though Parallel scored closer to the real replies.",
+    });
+  assert.match(
+    handoff("Cleo", job, finished(3, 8, -1.2, [-4.8, 0.9]))!.note,
+    /real replies\. Too few replies to rule out chance\.$/,
+  );
+  for (const report of [finished(3, 8, 0.2), finished(6, 8, 0.2)])
+    assert.deepEqual(handoff("Cleo", job, report), {
+      action: "Test next reply with Cleo’s voice →",
+      note: "The plain model did as well or better here. Read runs with that in mind.",
+    });
+  assert.equal(
+    handoff("Maya", job, finished(1, 1, -1, null))?.note,
+    "Fewer than 5 blind picks, so it is not marked calibrated.",
+  );
+});
+test("an interval that includes zero always warns, and self skips claims", () => {
+  assert.match(
+    handoff("Cleo", job, finished(6, 8, -1.2, [-4.8, 0.9]))!.note,
+    /plus memory\. Too few replies to rule out chance\.$/,
+  );
+  assert.deepEqual(
+    handoff("Cleo", { ...job, speaker: "self" }, finished(6, 8, -1.2)),
+    { action: "Write your next reply →", note: "" },
+  );
+});
+test("a stale or superseded result is not called calibrated", () => {
+  for (const latest of [
+    { jobId: "j", state: "stale", created: 100 },
+    { jobId: "newer", state: "tested", created: 200 },
+  ])
+    assert.equal(
+      handoff("Cleo", job, finished(6, 8, -1.2), latest as never)?.action,
+      "Test next reply with Cleo’s voice →",
+    );
+});
+test("no handoff before every blind pick is in", () => {
+  assert.equal(
+    handoff("Cleo", job, { ...finished(6, 8, -1), judged: 7 }),
+    null,
+  );
 });

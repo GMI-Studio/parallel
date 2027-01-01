@@ -125,3 +125,32 @@ test("agent preferences and multiline examples survive editing", () => {
   assert.deepEqual(unpack(pack(spec)), spec);
   assert.equal(pack(unpack("My original style")), "My original style");
 });
+
+test("a goal is trimmed and always sent", () => {
+  assert.equal(startInput(input).intent, "");
+  assert.equal(
+    startInput({ ...input, intent: "  Ask them out " }).intent,
+    "Ask them out",
+  );
+});
+
+import { PRESETS, choosePreset, presetFor } from "../src/presets";
+test("picking another lane's voice swaps the two, keeping three distinct", () => {
+  const start = PRESETS.slice(0, 3).map((p) => p.style);
+  const swapped = choosePreset(start, 0, PRESETS[2]);
+  assert.deepEqual(swapped, [start[2], start[1], start[0]]);
+  assert.deepEqual(choosePreset(start, 1, PRESETS[3]), [
+    start[0],
+    PRESETS[3].style,
+    start[2],
+  ]);
+  const adjusted = [
+    pack({ description: start[0], scales: [4, 2, 2, 2, 2, 2], examples: "" }),
+    start[1],
+    start[2],
+  ];
+  assert.deepEqual(choosePreset(adjusted, 0, PRESETS[0]), adjusted);
+  assert.equal(choosePreset(adjusted, 2, PRESETS[0])[2], adjusted[0]);
+  assert.equal(presetFor(adjusted[0], PRESETS)?.id, "nonchalant");
+  assert.equal(presetFor("Something else", PRESETS), undefined);
+});

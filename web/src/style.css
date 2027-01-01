@@ -151,7 +151,7 @@ small {
 .icon:hover,
 .contact:hover,
 .recent:hover,
-.style-row button:hover,
+.style-row .style-pick:hover,
 .profiles-link:hover,
 .new:hover {
   background: var(--mist);
@@ -163,6 +163,7 @@ small {
   min-height: 0;
 }
 .sr-only {
+  user-select: none;
   position: absolute;
   width: 1px;
   height: 1px;
@@ -297,7 +298,7 @@ nav h4 {
 .recent span,
 .contact small,
 .identity small,
-.style-row button > span:nth-child(2),
+.style-pick > span:nth-child(2),
 .lane-name h2,
 .tabs button {
   display: block;
@@ -624,7 +625,6 @@ footer {
   color: var(--sent);
 }
 .style-row,
-.readings,
 .lanes,
 .tabs {
   display: grid;
@@ -633,16 +633,11 @@ footer {
 .style-row {
   margin-top: 9px;
 }
-.style-row button {
+.style-row .style-pick {
   padding: 10px 3px;
   font-size: 14px;
   border-radius: 12px;
   gap: 8px;
-}
-.style-row button svg {
-  width: 13px;
-  height: 13px;
-  color: var(--soft);
 }
 .index {
   display: inline-grid;
@@ -994,13 +989,6 @@ blockquote,
   width: 100%;
   font-weight: 430;
 }
-.comparison {
-  width: min(1020px, 94vw);
-}
-.readings {
-  margin-block: 25px;
-  gap: 25px;
-}
 .split {
   align-items: flex-start;
 }
@@ -1170,9 +1158,6 @@ blockquote,
   .lane-body .message {
     font-size: 16px;
   }
-  .readings {
-    grid-template-columns: 1fr;
-  }
   .playback {
     gap: 12px;
     padding: 14px;
@@ -1181,9 +1166,6 @@ blockquote,
     display: none;
   }
   .profiles-link span {
-    display: none;
-  }
-  .style-row button svg {
     display: none;
   }
   .writing {
@@ -1276,13 +1258,13 @@ blockquote,
     margin-top: 3px;
     grid-template-columns: 1fr 1.25fr 0.8fr;
   }
-  .style-row button {
+  .style-row .style-pick {
     font-size: 12px;
     gap: 4px;
     display: flex;
     flex-direction: column;
   }
-  .style-row button > span:nth-child(2) {
+  .style-row .style-pick > span:nth-child(2) {
     max-width: 100%;
   }
   .style-row .index {

@@ -34,6 +34,7 @@ import {
   valueText,
   validateTrial,
   signedBits,
+  handoff,
 } from "./bench";
 import { Busy, ErrorLine } from "./ui";
 import { Bubbles } from "./history";
@@ -141,9 +142,11 @@ function Setup({
     [chat.messages, chat.backtests, speaker],
   );
   const count = Math.min(limit, data.counts.test);
+  const undated = chat.dated === false;
+  const ready = !undated && data.eligible;
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!busy && data.eligible)
+    if (!busy && ready)
       launch({ conversationId: chat.id, speaker, limit, repeats });
   }
   return (
@@ -171,8 +174,13 @@ function Setup({
         Parallel and the plain model each predict a past reply. Pick the closer
         voice without seeing the original.
       </p>
-      <Timeline history={data} />
-      {data.eligible ? (
+      {!undated && <Timeline history={data} />}
+      {undated ? (
+        <p role="status">
+          This paste has no dates, so replies can’t be split into earlier and
+          later ones. Import the WhatsApp or Instagram export to backtest.
+        </p>
+      ) : data.eligible ? (
         <>
           <small className="case-estimate">
             {count === 1
@@ -219,7 +227,7 @@ function Setup({
           six hours or more.
         </p>
       )}
-      <button className="primary start-test" disabled={!data.eligible || busy}>
+      <button className="primary start-test" disabled={!ready || busy}>
         {busy ? <Busy /> : <ArrowUpRight />}Start backtest
       </button>
     </form>
@@ -333,7 +341,15 @@ function BlindReview({
   );
 }
 
-function Results({ report }: { report: BacktestReport }) {
+function Results({
+  report,
+  next,
+  use,
+}: {
+  report: BacktestReport;
+  next: ReturnType<typeof handoff>;
+  use: () => void;
+}) {
   const votes = totals(report);
   const [mode, setMode] = useState<"profile" | "retrieval">("retrieval");
   if (!votes) return <p>No complete comparisons yet.</p>;
@@ -372,6 +388,14 @@ function Results({ report }: { report: BacktestReport }) {
           />
         ))}
       </div>
+      {next && (
+        <div className="handoff">
+          <button type="button" className="primary" onClick={use}>
+            {next.action}
+          </button>
+          {next.note && <small>{next.note}</small>}
+        </div>
+      )}
       {!enough && (
         <small>
           Small sample. These votes describe only the sessions tested.
@@ -503,8 +527,9 @@ type Props = {
   change: (next: BacktestJob) => void;
   selection: string;
   select: (id: string) => void;
+  onUse: () => void;
 };
-export function Backtest({ chat, change, selection, select }: Props) {
+export function Backtest({ chat, change, selection, select, onUse }: Props) {
   const jobs = useMemo(
     () =>
       (
@@ -646,7 +671,20 @@ export function Backtest({ chat, change, selection, select }: Props) {
                   busy={busy}
                 />
               ) : (
-                <Results report={review.report} />
+                <Results
+                  report={review.report}
+                  next={
+                    job
+                      ? handoff(
+                          chat.name,
+                          job,
+                          review.report,
+                          chat.calibration?.[job.speaker],
+                        )
+                      : null
+                  }
+                  use={onUse}
+                />
               )
             ) : (
               !error && (
